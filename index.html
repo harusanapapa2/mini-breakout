@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Mini Breakout + Items</title>
+  <style>
+    :root { color-scheme: light; }
+    html, body { height: 100%; margin: 0; background:#0b1020; font-family: -apple-system, system-ui, sans-serif; }
+    #wrap { height: 100%; display:flex; flex-direction:column; }
+    #hud {
+      display:flex; gap:10px; align-items:center; justify-content:space-between;
+      padding: 10px 14px; color:#e9eefc; font-size:14px;
+      user-select:none; -webkit-user-select:none;
+    }
+    #hud .left, #hud .right { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    #buffs { opacity: .9; font-size: 13px; }
+    button {
+      border:1px solid rgba(255,255,255,0.25);
+      background: rgba(255,255,255,0.08);
+      color:#e9eefc; padding:8px 10px; border-radius:10px;
+      font-size:14px;
+    }
+    button:active { transform: scale(0.98); }
+    #game {
+      flex: 1;
+      width: 100%;
+      max-width: 520px;
+      margin: 0 auto;
+      border-top: 1px solid rgba(255,255,255,0.15);
+      touch-action: none;
+    }
+    #panel {
+      position: fixed; inset: 0;
+      display:none; align-items:center; justify-content:center;
+      background: rgba(0,0,0,0.55);
+      padding: 18px;
+    }
+    #panel .box{
+      width:min(520px, 92vw);
+      background: rgba(255,255,255,0.08);
+      border:1px solid rgba(255,255,255,0.18);
+      border-radius: 18px;
+      padding: 16px;
+      color:#e9eefc;
+      backdrop-filter: blur(10px);
+    }
+    #panel h2{ margin: 0 0 8px; font-size: 18px; }
+    #panel p{ margin: 6px 0; line-height:1.45; font-size: 14px; opacity:0.95; }
+    #panel .row { display:flex; gap:10px; flex-wrap:wrap; margin-top: 10px; }
+    kbd{
+      display:inline-block; padding:2px 6px; border-radius:6px;
+      border:1px solid rgba(255,255,255,0.25);
+      background: rgba(255,255,255,0.10);
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="left">
+      <div>Score: <span id="score">0</span></div>
+      <div>Lives: <span id="lives">3</span></div>
+      <div>Level: <span id="level">1</span></div>
+      <div id="buffs">Buffs: <span id="buffText">-</span></div>
+    </div>
+    <div class="right">
+      <button id="btnPause">⏸ Pause</button>
+      <button id="btnRestart">↻ Restart</button>
+    </div>
+  </div>
+
+  <canvas id="game"></canvas>
+</div>
+
+<div id="panel">
+  <div class="box">
+    <h2 id="panelTitle">Mini Breakout + Items</h2>
+    <p id="panelText">画面をドラッグしてパドルを動かそう。タップで開始。</p>
+    <p style="opacity:.85">アイテム：<kbd>P</kbd>パドル拡大 / <kbd>M</kbd>マルチボール / <kbd>S</kbd>スロー</p>
+    <div class="row">
+      <button id="btnStart">▶ Start</button>
+      <button id="btnHow">？操作方法</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  const scoreEl = document.getElementById('score');
+  const livesEl = document.getElementById('lives');
+  const levelEl = document.getElementById('level');
+  const buffTextEl = document.getElementById('buffText');
+
+  const panel = document.getElementById('panel');
+  const panelTitle = document.getElementById('panelTitle');
+  const panelText = document.getElementById('panelText');
+  const btnStart = document.getElementById('btnStart');
+  const btnHow = document.getElementById('btnHow');
+
+  const btnPause = document.getElementById('btnPause');
+  const btnRestart = document.getElementById('btnRestart');
+
+  // ===== Game state =====
+  let W = 360, H = 640, dpr = 1;
+  let running = false;
+  let paused = false;
+
+  let score = 0;
+  let lives = 3;
+  let level = 1;
+
+  // paddle
+  const paddle = { baseW: 96, w: 96, h: 14, x: 0, y: 0, vx: 0 };
+
+  // balls (multi-ball)
+  let balls = [];
+  function makeBall() {
+    return { r: 8, x: 0, y: 0, vx: 0, vy: 0, stuck: true };
+  }
+
+  // bricks
+  let bricks = [];
+  let brickRows = 6;
+  let brickCols = 8;
+
+  // falling items
+  let items = []; // {x,y,vy,type,w,h}
+  const ITEM_DROP_CHANCE = 0.18; // 18%
+
+  // buffs with timers (seconds)
+  let buffPaddle = 0; // enlarge
+  let buffSlow = 0;   // slow motion
+
+  // pointer
+  let pointerDown = false;
+  let pointerX = 0;
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    W = Math.floor(rect.width);
+    H = Math.floor(rect.height);
+
+    canvas.width  = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // responsive scaling
+    paddle.baseW = Math.max(84, Math.min(130, Math.floor(W * 0.26)));
+    paddle.w = paddle.baseW;
+    paddle.h = Math.max(12, Math.floor(H * 0.02));
+    paddle.y = H - Math.floor(H * 0.08);
+
+    // base ball radius
+    const br = Math.max(7, Math.min(10, Math.floor(W * 0.022)));
+    for (const b of balls) b.r = br;
+
+    if (!running) {
+      resetPositions();
+      draw();
+    }
+  }
+
+  function resetPositions() {
+    paddle.x = (W - paddle.w) / 2;
+
+    if (balls.length === 0) balls = [makeBall()];
+    const main = balls[0];
+    main.x = paddle.x + paddle.w / 2;
+    main.y = paddle.y - main.r - 2;
+    main.vx = 0; main.vy = 0; main.stuck = true;
+
+    // remove extra balls on reset/continue to keep it fair
+    balls = [main];
+    items = [];
+  }
+
+  function makeLevel() {
+    bricks = [];
+    brickRows = Math.min(8, 5 + Math.floor((level - 1) * 0.7));
+    brickCols = Math.min(10, 7 + Math.floor((level - 1) * 0.5));
+
+    const topPad = Math.floor(H * 0.10);
+    const sidePad = Math.floor(W * 0.06);
+    const gap = Math.max(4, Math.floor(W * 0.012));
+
+    const totalGapW = gap * (brickCols - 1);
+    const bw = Math.floor((W - sidePad * 2 - totalGapW) / brickCols);
+    const bh = Math.max(14, Math.floor(H * 0.028));
+
+    for (let r = 0; r < brickRows; r++) {
+      for (let c = 0; c < brickCols; c++) {
+        const x = sidePad + c * (bw + gap);
+        const y = topPad + r * (bh + gap);
+        const hp = 1 + Math.floor((level - 1) / 3);
+        bricks.push({ x, y, w: bw, h: bh, hp });
+      }
+    }
+  }
+
+  function serveBall(ball) {
+    ball.stuck = false;
+    const base = 220 + level * 18;
+    const angle = (-Math.PI / 3) + Math.random() * (Math.PI * 2/3);
+    ball.vx = Math.cos(angle) * base;
+    ball.vy = -Math.abs(Math.sin(angle) * base) - base * 0.35;
+  }
+
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+  // collision helpers
+  function circleRectCollide(cx, cy, cr, rx, ry, rw, rh) {
+    const nx = clamp(cx, rx, rx + rw);
+    const ny = clamp(cy, ry, ry + rh);
+    const dx = cx - nx;
+    const dy = cy - ny;
+    return (dx*dx + dy*dy) <= cr*cr;
+  }
+
+  function reflectFromPaddle(ball) {
+    const hit = (ball.x - (paddle.x + paddle.w/2)) / (paddle.w/2);
+    const maxAngle = Math.PI * 0.38;
+    const angle = hit * maxAngle;
+
+    const speed = Math.hypot(ball.vx, ball.vy) || 1;
+    const newSpeed = clamp(speed * 1.02, 240, 520);
+
+    ball.vx = Math.sin(angle) * newSpeed;
+    ball.vy = -Math.cos(angle) * newSpeed;
+  }
+
+  // ===== Items & buffs =====
+  function maybeDropItem(brick) {
+    if (Math.random() > ITEM_DROP_CHANCE) return;
+    const roll = Math.random();
+    let type = "P";
+    if (roll < 0.33) type = "P";       // Paddle enlarge
+    else if (roll < 0.66) type = "M";  // Multiball
+    else type = "S";                   // Slow
+
+    const w = Math.max(28, Math.floor(W * 0.08));
+    const h = Math.max(18, Math.floor(H * 0.03));
+    items.push({
+      type,
+      x: brick.x + brick.w/2 - w/2,
+      y: brick.y + brick.h/2 - h/2,
+      w, h,
+      vy: 120 + level * 10
+    });
+  }
+
+  function applyItem(type) {
+    if (type === "P") {
+      buffPaddle = Math.max(buffPaddle, 12); // seconds
+      score += 25;
+    } else if (type === "S") {
+      buffSlow = Math.max(buffSlow, 10);
+      score += 25;
+    } else if (type === "M") {
+      spawnMultiBall();
+      score += 35;
+    }
+    scoreEl.textContent = score;
+    updateBuffText();
+  }
+
+  function updateBuffText() {
+    const tags = [];
+    if (buffPaddle > 0) tags.push(`P:${Math.ceil(buffPaddle)}s`);
+    if (buffSlow > 0) tags.push(`S:${Math.ceil(buffSlow)}s`);
+    buffTextEl.textContent = tags.length ? tags.join(" ") : "-";
+  }
+
+  function spawnMultiBall() {
+    // add 2 extra balls based on main ball direction
+    const main = balls[0];
+    if (!main || main.stuck) {
+      // if before serve, just serve and then spawn on next frame
+      serveBall(main);
+    }
+    const speed = Math.hypot(main.vx, main.vy) || (240 + level*10);
+    const angles = [-0.22, +0.22];
+    for (const a of angles) {
+      const b = makeBall();
+      b.r = main.r;
+      b.stuck = false;
+      b.x = main.x; b.y = main.y;
+      const baseAng = Math.atan2(main.vy, main.vx);
+      const ang = baseAng + a;
+      b.vx = Math.cos(ang) * speed;
+      b.vy = Math.sin(ang) * speed;
+      balls.push(b);
+    }
+  }
+
+  function update(dt) {
+    if (!running || paused) return;
+
+    // update buffs timers
+    if (buffPaddle > 0) buffPaddle = Math.max(0, buffPaddle - dt);
+    if (buffSlow > 0) buffSlow = Math.max(0, buffSlow - dt);
+
+    // apply paddle size buff
+    const targetW = buffPaddle > 0 ? Math.floor(paddle.baseW * 1.55) : paddle.baseW;
+    // smooth size change
+    paddle.w += (targetW - paddle.w) * Math.min(1, dt * 10);
+    paddle.w = clamp(paddle.w, paddle.baseW, Math.floor(paddle.baseW * 1.6));
+    paddle.x = clamp(paddle.x, 0, W - paddle.w);
+
+    updateBuffText();
+
+    // paddle movement
+    const targetX = clamp(pointerX - paddle.w/2, 0, W - paddle.w);
+    const diff = targetX - paddle.x;
+    paddle.vx = diff * 12;
+    paddle.x += paddle.vx * dt;
+
+    // items falling
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      it.y += it.vy * dt;
+
+      // catch by paddle
+      const caught = (it.x + it.w > paddle.x && it.x < paddle.x + paddle.w &&
+                      it.y + it.h > paddle.y && it.y < paddle.y + paddle.h);
+      if (caught) {
+        applyItem(it.type);
+        items.splice(i, 1);
+        continue;
+      }
+      // out of screen
+      if (it.y > H + 40) items.splice(i, 1);
+    }
+
+    // ball speed modifier (slow buff)
+    const slowFactor = buffSlow > 0 ? 0.72 : 1.0;
+
+    // update each ball
+    for (let bi = balls.length - 1; bi >= 0; bi--) {
+      const ball = balls[bi];
+
+      if (ball.stuck) {
+        ball.x = paddle.x + paddle.w/2;
+        ball.y = paddle.y - ball.r - 2;
+        continue;
+      }
+
+      // move
+      ball.x += ball.vx * slowFactor * dt;
+      ball.y += ball.vy * slowFactor * dt;
+
+      // walls
+      if (ball.x - ball.r < 0) { ball.x = ball.r; ball.vx *= -1; }
+      if (ball.x + ball.r > W) { ball.x = W - ball.r; ball.vx *= -1; }
+      if (ball.y - ball.r < 0) { ball.y = ball.r; ball.vy *= -1; }
+
+      // bottom: lose this ball
+      if (ball.y - ball.r > H) {
+        // remove extra balls first; if last ball -> life loss
+        if (balls.length > 1) {
+          balls.splice(bi, 1);
+          continue;
+        } else {
+          lives--;
+          livesEl.textContent = lives;
+          if (lives <= 0) {
+            gameOver();
+          } else {
+            resetPositions();
+            showPanel("Miss!", "残機が減りました。タップで再開。", "▶ Continue");
+          }
+          return;
+        }
+      }
+
+      // paddle collide
+      if (circleRectCollide(ball.x, ball.y, ball.r, paddle.x, paddle.y, paddle.w, paddle.h) && ball.vy > 0) {
+        ball.y = paddle.y - ball.r - 0.5;
+        reflectFromPaddle(ball);
+      }
+
+      // bricks collide
+      for (let i = 0; i < bricks.length; i++) {
+        const b = bricks[i];
+        if (b.hp <= 0) continue;
+
+        if (circleRectCollide(ball.x, ball.y, ball.r, b.x, b.y, b.w, b.h)) {
+          // rough reflection by previous pos
+          const prevX = ball.x - ball.vx * slowFactor * dt;
+          const prevY = ball.y - ball.vy * slowFactor * dt;
+          const hitFromLeft  = prevX <= b.x - ball.r;
+          const hitFromRight = prevX >= b.x + b.w + ball.r;
+          const hitFromTop   = prevY <= b.y - ball.r;
+          const hitFromBot   = prevY >= b.y + b.h + ball.r;
+
+          if (hitFromLeft || hitFromRight) ball.vx *= -1;
+          else if (hitFromTop || hitFromBot) ball.vy *= -1;
+          else {
+            if (Math.abs(ball.vx) > Math.abs(ball.vy)) ball.vx *= -1;
+            else ball.vy *= -1;
+          }
+
+          b.hp--;
+          score += 10;
+          scoreEl.textContent = score;
+
+          if (b.hp <= 0) {
+            maybeDropItem(b);
+          }
+
+          // slight speed up (base speed), slowFactor handles actual move
+          const sp = Math.hypot(ball.vx, ball.vy) || 1;
+          const sp2 = clamp(sp * 1.01, 220, 560);
+          ball.vx = (ball.vx / sp) * sp2;
+          ball.vy = (ball.vy / sp) * sp2;
+
+          break;
+        }
+      }
+    }
+
+    // clear check
+    if (bricks.every(b => b.hp <= 0)) {
+      level++;
+      levelEl.textContent = level;
+      makeLevel();
+      resetPositions();
+      items = [];
+      buffPaddle = 0; buffSlow = 0;
+      updateBuffText();
+      showPanel("Level Up!", "ブロックを全て破壊！ タップで次のレベルへ。", "▶ Next");
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0,0,W,H);
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, "#101a3a");
+    g.addColorStop(1, "#060914");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+
+    // bricks
+    for (const b of bricks) {
+      if (b.hp <= 0) continue;
+      const t = clamp((b.y / H), 0, 1);
+      ctx.fillStyle = `rgba(120, 180, 255, ${0.18 + 0.25*(1-t)})`;
+      ctx.strokeStyle = "rgba(255,255,255,0.16)";
+      roundRect(b.x, b.y, b.w, b.h, 8);
+      ctx.fill();
+      ctx.stroke();
+
+      if (b.hp > 1) {
+        ctx.fillStyle = "rgba(255,255,255,0.55)";
+        ctx.font = "12px -apple-system, system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(b.hp), b.x + b.w/2, b.y + b.h/2);
+      }
+    }
+
+    // items
+    for (const it of items) {
+      ctx.fillStyle = "rgba(255,255,255,0.10)";
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      roundRect(it.x, it.y, it.w, it.h, 10);
+      ctx.fill(); ctx.stroke();
+
+      ctx.fillStyle = "rgba(255,255,255,0.92)";
+      ctx.font = `bold ${Math.max(14, Math.floor(it.h*0.68))}px -apple-system, system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(it.type, it.x + it.w/2, it.y + it.h/2 + 1);
+    }
+
+    // paddle
+    ctx.fillStyle = "rgba(255,255,255,0.88)";
+    roundRect(paddle.x, paddle.y, paddle.w, paddle.h, 10);
+    ctx.fill();
+
+    // balls
+    for (const ball of balls) {
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255,255,255,0.95)";
+      ctx.fill();
+    }
+
+    if (paused) {
+      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = "rgba(255,255,255,0.92)";
+      ctx.font = "20px -apple-system, system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Paused", W/2, H/2);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr, y);
+    ctx.arcTo(x+w, y, x+w, y+h, rr);
+    ctx.arcTo(x+w, y+h, x, y+h, rr);
+    ctx.arcTo(x, y+h, x, y, rr);
+    ctx.arcTo(x, y, x+w, y, rr);
+    ctx.closePath();
+  }
+
+  // ===== UI & Flow =====
+  function showPanel(title, text, startLabel="▶ Start") {
+    panelTitle.textContent = title;
+    panelText.textContent = text;
+    btnStart.textContent = startLabel;
+    panel.style.display = "flex";
+    running = false;
+    paused = false;
+    btnPause.textContent = "⏸ Pause";
+    draw();
+  }
+  function hidePanel() { panel.style.display = "none"; }
+
+  function startGame() {
+    hidePanel();
+    running = true;
+    paused = false;
+    // serve first ball if stuck
+    if (balls[0]?.stuck) serveBall(balls[0]);
+  }
+
+  function restartAll() {
+    score = 0; lives = 3; level = 1;
+    scoreEl.textContent = score;
+    livesEl.textContent = lives;
+    levelEl.textContent = level;
+
+    items = [];
+    buffPaddle = 0; buffSlow = 0;
+    updateBuffText();
+
+    balls = [makeBall()];
+    makeLevel();
+    resetPositions();
+    showPanel("Mini Breakout + Items", "画面をドラッグしてパドルを動かそう。タップで開始。", "▶ Start");
+  }
+
+  function gameOver() {
+    showPanel("Game Over", `スコア：${score} でした。リスタートで再挑戦！`, "↻ Restart");
+  }
+
+  btnStart.addEventListener('click', () => {
+    if (panelTitle.textContent === "Game Over") {
+      restartAll();
+    } else {
+      startGame();
+    }
+  });
+
+  btnHow.addEventListener('click', () => {
+    panelText.textContent = "操作：画面をドラッグ（指でなぞる）→パドル移動。タップで開始/再開。ブロックを壊すとアイテムが落ちることがあります。";
+  });
+
+  btnPause.addEventListener('click', () => {
+    if (!running) return;
+    paused = !paused;
+    btnPause.textContent = paused ? "▶ Resume" : "⏸ Pause";
+    draw();
+  });
+
+  btnRestart.addEventListener('click', () => restartAll());
+
+  // ===== Pointer =====
+  function setPointerFromEvent(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (ev.clientX - rect.left);
+    pointerX = clamp(x, 0, W);
+  }
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    pointerDown = true;
+    canvas.setPointerCapture(ev.pointerId);
+    setPointerFromEvent(ev);
+
+    if (!running && panel.style.display !== "none") {
+      startGame();
+    } else {
+      // if all balls stuck (rare), serve main
+      if (balls[0]?.stuck) serveBall(balls[0]);
+    }
+  });
+
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!pointerDown && ev.pointerType !== "mouse") return;
+    setPointerFromEvent(ev);
+  });
+
+  canvas.addEventListener('pointerup', (ev) => {
+    pointerDown = false;
+    try { canvas.releasePointerCapture(ev.pointerId); } catch {}
+  });
+
+  canvas.addEventListener('touchstart', (e) => e.preventDefault(), {passive:false});
+  canvas.addEventListener('touchmove', (e) => e.preventDefault(), {passive:false});
+
+  // ===== Main loop =====
+  let last = 0;
+  function loop(ts) {
+    const t = ts / 1000;
+    const dt = Math.min(0.02, (t - last) || 0);
+    last = t;
+
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // init
+  window.addEventListener('resize', resize);
+  balls = [makeBall()];
+  makeLevel();
+  showPanel("Mini Breakout + Items", "画面をドラッグしてパドルを動かそう。タップで開始。", "▶ Start");
+  resize();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
